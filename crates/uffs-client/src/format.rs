@@ -151,14 +151,16 @@ mod platform_tz {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |dur| dur.as_secs());
 
-        // Use `try_from` instead of `as` so we neither trigger nor need to
-        // suppress `clippy::cast_possible_wrap`.  Nightly clippy's handling
-        // of `u64 as libc::time_t` differs between macOS (`time_t = c_long`,
-        // lint fires) and Linux (`time_t = i64`, lint no longer fires),
-        // which made a static `#[expect(cast_possible_wrap)]` platform-
-        // dependently stale.  `try_from` is portable and the saturating
-        // fallback is unreachable for any realistic Unix epoch.
-        let epoch = libc::time_t::try_from(secs).unwrap_or(libc::time_t::MAX);
+        // The type of `epoch` is the one `localtime_r` takes, inferred from
+        // the call below and never named here.  `time_t` is `c_long` on
+        // macOS and `i64` on Linux, and the `libc` crate marks the name
+        // deprecated on musl, where its width is going to change: code that
+        // names it warns in the static Linux release build, and a cast
+        // written for one width is wrong for another.  A count of seconds
+        // that does not fit is answered like every other failure here.
+        let Ok(epoch) = secs.try_into() else {
+            return 0; // fallback to UTC
+        };
 
         // Safety: `core::mem::zeroed()` produces a valid `libc::tm` —
         // it is a plain-old-data struct with no invariants.
@@ -331,43 +333,88 @@ pub fn parse_size(spec: &str) -> Result<u64, ParseSizeError> {
     Ok(count.saturating_mul(multiplier))
 }
 
-/// Check whether a string is a recognized aggregate preset name.
+/// One aggregate preset as the command line names it: its name and the
+/// other spellings accepted for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AggregatePresetName {
+    /// The preset's name (`by_extension`), as help text lists it.
+    pub name: &'static str,
+    /// Other accepted spellings (`byextension`, `extension`, `by_ext`, `ext`).
+    pub aliases: &'static [&'static str],
+}
+
+/// Every aggregate preset, in the order help text lists them.
+///
+/// The one list the client side reads: `is_aggregate_preset` validates
+/// against it and `uffs --agg --help` prints it, so the two cannot drift.
+/// The daemon expands presets with `uffs_core::aggregate::AggregatePreset`;
+/// a test in `uffs-daemon` holds that parser to this list.
+pub const AGGREGATE_PRESETS: &[AggregatePresetName] = &[
+    AggregatePresetName {
+        name: "overview",
+        aliases: &[],
+    },
+    AggregatePresetName {
+        name: "by_type",
+        aliases: &["bytype", "type"],
+    },
+    AggregatePresetName {
+        name: "by_extension",
+        aliases: &["byextension", "extension", "by_ext", "ext"],
+    },
+    AggregatePresetName {
+        name: "by_drive",
+        aliases: &["bydrive", "drive"],
+    },
+    AggregatePresetName {
+        name: "by_size",
+        aliases: &["bysize", "size"],
+    },
+    AggregatePresetName {
+        name: "by_age",
+        aliases: &["byage", "age"],
+    },
+    AggregatePresetName {
+        name: "storage",
+        aliases: &[],
+    },
+    AggregatePresetName {
+        name: "activity",
+        aliases: &[],
+    },
+    AggregatePresetName {
+        name: "top_folders",
+        aliases: &["topfolders", "folders"],
+    },
+    AggregatePresetName {
+        name: "duplicates",
+        aliases: &["dups"],
+    },
+    AggregatePresetName {
+        name: "media",
+        aliases: &[],
+    },
+    AggregatePresetName {
+        name: "cleanup",
+        aliases: &[],
+    },
+];
+
+/// Check whether a string is a recognized aggregate preset name (any case,
+/// any spelling in [`AGGREGATE_PRESETS`]).
 ///
 /// The full expansion and execution of presets happens on the daemon side;
 /// this is a lightweight check so the thin CLI can validate user input
 /// before sending it over the wire.
 #[must_use]
 pub(crate) fn is_aggregate_preset(spec: &str) -> bool {
-    matches!(
-        spec.to_ascii_lowercase().as_str(),
-        "overview"
-            | "by_type"
-            | "bytype"
-            | "type"
-            | "by_extension"
-            | "byextension"
-            | "extension"
-            | "by_ext"
-            | "ext"
-            | "by_drive"
-            | "bydrive"
-            | "drive"
-            | "by_size"
-            | "bysize"
-            | "size"
-            | "by_age"
-            | "byage"
-            | "age"
-            | "storage"
-            | "activity"
-            | "top_folders"
-            | "topfolders"
-            | "folders"
-            | "duplicates"
-            | "dups"
-            | "media"
-            | "cleanup"
-    )
+    AGGREGATE_PRESETS.iter().any(|preset| {
+        preset.name.eq_ignore_ascii_case(spec)
+            || preset
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(spec))
+    })
 }
 
 /// Extract a drive letter from a search pattern, if present.
